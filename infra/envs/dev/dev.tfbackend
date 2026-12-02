@@ -1,0 +1,5 @@
+resource_group_name  = "rg-terraform-state"
+storage_account_name = "sttfstateinterviewreact"
+container_name       = "tfstate-dev"
+key                  = "example-crm.tfstate"
+use_azuread_auth     = true
