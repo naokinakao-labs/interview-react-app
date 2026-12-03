@@ -1,0 +1,128 @@
+name: Terraform
+
+on:
+  pull_request:
+    branches: [dev, qa, stg, prd]
+    paths:
+      - "infra/**"
+      - ".github/workflows/terraform.yml"
+  push:
+    branches: [dev, qa, stg, prd]
+    paths:
+      - "infra/**"
+      - ".github/workflows/terraform.yml"
+
+concurrency:
+  group: terraform-${{ github.event_name == 'pull_request' && github.base_ref || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  terraform:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+
+    defaults:
+      run:
+        shell: bash
+        working-directory: infra
+
+    env:
+      TF_ENV: ${{ github.event_name == 'pull_request' && github.base_ref || github.ref_name }}
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_location: ${{ vars.AZURE_LOCATION }}
+      TF_VAR_static_web_app_location: ${{ vars.AZURE_STATIC_WEB_APP_LOCATION }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Init
+        run: terraform init -input=false -reconfigure -backend-config="envs/${TF_ENV}/${TF_ENV}.tfbackend"
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        if: github.event_name == 'pull_request'
+        run: |
+          terraform plan \
+            -input=false \
+            -no-color \
+            -var-file="envs/${TF_ENV}/${TF_ENV}.tfvars" \
+            -out=tfplan | tee plan.txt
+
+      - name: Comment PR - Terraform plan
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const fs = require('fs');
+
+            const envName = process.env.TF_ENV;
+            const marker = `<!-- terraform-plan-${envName} -->`;
+            const maxPlanLength = 60000;
+
+            let plan = fs.readFileSync('infra/plan.txt', 'utf8');
+            if (plan.length > maxPlanLength) {
+              plan = plan.slice(0, maxPlanLength) + '\n\n... plan truncated, see the workflow logs for the full output.';
+            }
+
+            let create = 0, update = 0, destroy = 0;
+            const match = plan.match(/Plan:\s+(\d+)\s+to add,\s+(\d+)\s+to change,\s+(\d+)\s+to destroy\./);
+            if (match) {
+              [, create, update, destroy] = match;
+            }
+
+            const body = [
+              marker,
+              `### Terraform Plan — ${envName}`,
+              '',
+              `🟢 Create: ${create} &nbsp; 🟡 Update: ${update} &nbsp; 🔴 Destroy: ${destroy}`,
+              '',
+              '<details>',
+              '<summary>Show full plan</summary>',
+              '',
+              '```',
+              plan,
+              '```',
+              '',
+              '</details>',
+            ].join('\n');
+
+            const { owner, repo } = context.repo;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: context.issue.number,
+            });
+
+            const existing = comments.find((c) => c.body?.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number: context.issue.number, body });
+            }
+
+      - name: Terraform Apply
+        if: github.event_name == 'push'
+        run: |
+          terraform apply \
+            -input=false \
+            -auto-approve \
+            -var-file="envs/${TF_ENV}/${TF_ENV}.tfvars"
