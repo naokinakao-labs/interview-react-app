@@ -6,11 +6,8 @@ on:
     paths:
       - "infra/**"
       - ".github/workflows/terraform.yml"
-  push:
-    branches: [dev, qa, stg, prd]
-    paths:
-      - "infra/**"
-      - ".github/workflows/terraform.yml"
+  # Apply on merge is triggered by deploy.yml
+  workflow_call:
 
 concurrency:
   group: terraform-${{ github.event_name == 'pull_request' && github.base_ref || github.ref_name }}
@@ -23,6 +20,7 @@ jobs:
       contents: read
       pull-requests: write
       id-token: write
+      security-events: write
 
     defaults:
       run:
@@ -52,13 +50,47 @@ jobs:
       - name: Terraform Format Check
         run: terraform fmt -check -recursive
 
+      - name: Setup TFLint
+        uses: terraform-linters/setup-tflint@v6
+        with:
+          tflint_version: v0.66.0
+
+      # Scans don't stop the job right away so their results can be posted on the PR;
+      # the "Fail on scan findings" step blocks plan/apply afterwards.
+      - name: TFLint
+        id: tflint
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          tflint --init
+          tflint --recursive --format compact 2>&1 | tee tflint.txt
+
+      - name: Trivy misconfiguration scan
+        id: trivy
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$PWD:/src" aquasec/trivy:0.77.0 config \
+            --format sarif --output /src/trivy.sarif /src
+          docker run --rm -v "$PWD:/src" aquasec/trivy:0.77.0 config \
+            --severity HIGH,CRITICAL --exit-code 1 /src 2>&1 | tee trivy.txt
+
+      - name: Upload Trivy results to GitHub Security
+        if: always() && hashFiles('infra/trivy.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: infra/trivy.sarif
+          category: trivy-terraform
+
       - name: Terraform Init
+        id: init
         run: terraform init -input=false -reconfigure -backend-config="envs/${TF_ENV}/${TF_ENV}.tfbackend"
 
       - name: Terraform Validate
         run: terraform validate
 
       - name: Terraform Plan
+        id: plan
         if: github.event_name == 'pull_request'
         run: |
           terraform plan \
@@ -67,42 +99,53 @@ jobs:
             -var-file="envs/${TF_ENV}/${TF_ENV}.tfvars" \
             -out=tfplan | tee plan.txt
 
-      - name: Comment PR - Terraform plan
-        if: github.event_name == 'pull_request'
+      - name: Comment PR - Terraform results
+        if: always() && github.event_name == 'pull_request'
         uses: actions/github-script@v9
+        env:
+          TFLINT_OUTCOME: ${{ steps.tflint.outcome }}
+          TRIVY_OUTCOME: ${{ steps.trivy.outcome }}
+          PLAN_OUTCOME: ${{ steps.plan.outcome }}
         with:
           script: |
             const fs = require('fs');
 
             const envName = process.env.TF_ENV;
             const marker = `<!-- terraform-plan-${envName} -->`;
-            const maxPlanLength = 60000;
+            const icon = (outcome) => ({ success: '✅', failure: '❌', skipped: '⏭️' })[outcome] ?? '⚪';
+            const read = (path, max) => {
+              if (!fs.existsSync(path)) return '';
+              const text = fs.readFileSync(path, 'utf8').replace(/\u001b\[[0-9;]*m/g, '').trim();
+              return text.length > max ? text.slice(0, max) + '\n\n... truncated, see the workflow logs.' : text;
+            };
+            const details = (summary, text, open) =>
+              text ? ['', `<details${open ? ' open' : ''}>`, `<summary>${summary}</summary>`, '', '```', text, '```', '', '</details>'] : [];
 
-            let plan = fs.readFileSync('infra/plan.txt', 'utf8');
-            if (plan.length > maxPlanLength) {
-              plan = plan.slice(0, maxPlanLength) + '\n\n... plan truncated, see the workflow logs for the full output.';
-            }
+            const tflint = read('infra/tflint.txt', 15000);
+            const tflintIssues = tflint.match(/(\d+) issue\(s\) found/)?.[1] ?? '0';
 
-            let create = 0, update = 0, destroy = 0;
-            const match = plan.match(/Plan:\s+(\d+)\s+to add,\s+(\d+)\s+to change,\s+(\d+)\s+to destroy\./);
-            if (match) {
-              [, create, update, destroy] = match;
-            }
+            const trivy = read('infra/trivy.txt', 15000);
+            const trivyCounts = trivy.match(/Failures:\s*\d+\s*\(([^)]*)\)/g) ?? [];
+
+            const plan = read('infra/plan.txt', 30000);
+            const [, create = 0, update = 0, destroy = 0] =
+              plan.match(/Plan:\s+(\d+)\s+to add,\s+(\d+)\s+to change,\s+(\d+)\s+to destroy\./) ?? [];
 
             const body = [
               marker,
-              `### Terraform Plan — ${envName}`,
+              `### Terraform — ${envName}`,
               '',
-              `🟢 Create: ${create} &nbsp; 🟡 Update: ${update} &nbsp; 🔴 Destroy: ${destroy}`,
+              `#### ${icon(process.env.TFLINT_OUTCOME)} TFLint`,
+              `Issues: ${tflintIssues}`,
+              ...details('Show TFLint output', tflint, process.env.TFLINT_OUTCOME === 'failure'),
               '',
-              '<details>',
-              '<summary>Show full plan</summary>',
+              `#### ${icon(process.env.TRIVY_OUTCOME)} Trivy (HIGH, CRITICAL)`,
+              trivyCounts.length ? trivyCounts.join('<br>') : 'No misconfigurations found.',
+              ...details('Show Trivy output', trivy, process.env.TRIVY_OUTCOME === 'failure'),
               '',
-              '```',
-              plan,
-              '```',
-              '',
-              '</details>',
+              `#### ${icon(process.env.PLAN_OUTCOME)} Plan`,
+              plan ? `🟢 Create: ${create} &nbsp; 🟡 Update: ${update} &nbsp; 🔴 Destroy: ${destroy}` : 'Plan did not run. Check the workflow logs.',
+              ...details('Show full plan', plan, false),
             ].join('\n');
 
             const { owner, repo } = context.repo;
@@ -118,6 +161,12 @@ jobs:
             } else {
               await github.rest.issues.createComment({ owner, repo, issue_number: context.issue.number, body });
             }
+
+      - name: Fail on scan findings
+        if: steps.tflint.outcome == 'failure' || steps.trivy.outcome == 'failure'
+        run: |
+          echo "::error::TFLint: ${{ steps.tflint.outcome }}, Trivy: ${{ steps.trivy.outcome }}. See the logs or the PR comment."
+          exit 1
 
       - name: Terraform Apply
         if: github.event_name == 'push'

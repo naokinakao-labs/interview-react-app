@@ -12,12 +12,25 @@ dist/
 dist-ssr/
 *.local
 .env.*.local
+coverage/
+test-results.json
+test-results/
+playwright-report/
+e2e-results.json
+.lighthouseci/
+lint.txt
+audit.json
+audit.txt
 
 # Terraform
 .terraform/
 *.tfstate
 *.tfstate.*
 *.tfplan
+*.sarif
+tflint.txt
+trivy.txt
+plan.txt
 crash.log
 crash.*.log
 override.tf

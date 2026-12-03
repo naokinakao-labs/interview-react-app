@@ -6,11 +6,8 @@ on:
     paths:
       - "app/**"
       - ".github/workflows/app.yml"
-  push:
-    branches: [dev, qa, stg, prd]
-    paths:
-      - "app/**"
-      - ".github/workflows/app.yml"
+  # Build and deploy on merge is triggered by deploy.yml
+  workflow_call:
 
 concurrency:
   group: app-${{ github.event_name == 'pull_request' && github.base_ref || github.ref_name }}
@@ -25,6 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      pull-requests: write
 
     defaults:
       run:
@@ -43,6 +41,138 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      # Lint and audit don't stop the job right away so their results can be posted on the PR;
+      # the "Fail on lint or audit findings" step blocks the build afterwards.
+      - name: Lint
+        id: lint
+        continue-on-error: true
+        run: npm run lint 2>&1 | tee lint.txt
+
+      - name: Dependency audit
+        id: audit
+        continue-on-error: true
+        run: |
+          npm audit --json > audit.json || true
+          npm audit --audit-level=high 2>&1 | tee audit.txt
+
+      - name: Test
+        id: test
+        run: npm run test:coverage -- --reporter=default --reporter=json --outputFile.json=test-results.json
+
+      - name: Comment PR - App results
+        if: always() && github.event_name == 'pull_request' && steps.lint.outcome != 'skipped'
+        uses: actions/github-script@v9
+        env:
+          LINT_OUTCOME: ${{ steps.lint.outcome }}
+          AUDIT_OUTCOME: ${{ steps.audit.outcome }}
+          TEST_OUTCOME: ${{ steps.test.outcome }}
+        with:
+          script: |
+            const fs = require('fs');
+
+            const envName = process.env.APP_ENV;
+            const marker = `<!-- app-tests-${envName} -->`;
+            const readJson = (path) => (fs.existsSync(path) ? JSON.parse(fs.readFileSync(path, 'utf8')) : null);
+            const stripAnsi = (text) => text.replace(/\u001b\[[0-9;]*m/g, '');
+            const icon = (outcome) => ({ success: '✅', failure: '❌', skipped: '⏭️' })[outcome] ?? '⚪';
+            const readText = (path, max) => {
+              if (!fs.existsSync(path)) return '';
+              const text = stripAnsi(fs.readFileSync(path, 'utf8')).trim();
+              return text.length > max ? text.slice(0, max) + '\n\n... truncated, see the workflow logs.' : text;
+            };
+            const details = (summary, text, open) =>
+              text ? ['', `<details${open ? ' open' : ''}>`, `<summary>${summary}</summary>`, '', '```', text, '```', '', '</details>'] : [];
+
+            const lines = [marker, `### App — ${envName}`, ''];
+
+            const lint = readText('app/lint.txt', 15000);
+            const lintCounts = lint.match(/Found (\d+) warnings? and (\d+) errors?/);
+            lines.push(
+              `#### ${icon(process.env.LINT_OUTCOME)} oxlint`,
+              lintCounts
+                ? `⚠️ Warnings: ${lintCounts[1]} &nbsp; ❌ Errors: ${lintCounts[2]}`
+                : process.env.LINT_OUTCOME === 'success' ? 'No issues found.' : 'See the output below.',
+              ...details('Show oxlint output', lint, process.env.LINT_OUTCOME === 'failure'),
+              '',
+            );
+
+            const audit = readJson('app/audit.json')?.metadata?.vulnerabilities;
+            lines.push(`#### ${icon(process.env.AUDIT_OUTCOME)} npm audit (fails on high or critical)`);
+            lines.push(
+              audit
+                ? `🔴 Critical: ${audit.critical} &nbsp; 🟠 High: ${audit.high} &nbsp; 🟡 Moderate: ${audit.moderate} &nbsp; 🔵 Low: ${audit.low}`
+                : 'No results.',
+            );
+            if (audit?.total) {
+              lines.push(...details('Show npm audit output', readText('app/audit.txt', 15000), process.env.AUDIT_OUTCOME === 'failure'));
+            }
+            lines.push('', `#### ${icon(process.env.TEST_OUTCOME)} Tests`);
+
+            const results = readJson('app/test-results.json');
+            const coverage = readJson('app/coverage/coverage-summary.json');
+
+            if (!results) {
+              lines.push('⚠️ Tests did not produce results. Check the workflow logs.');
+            } else {
+              const icon = results.numFailedTests > 0 ? '❌' : '✅';
+              lines.push(
+                `${icon} Passed: ${results.numPassedTests} &nbsp; ❌ Failed: ${results.numFailedTests} &nbsp; ⏭️ Skipped: ${results.numPendingTests} &nbsp; Total: ${results.numTotalTests}`,
+              );
+
+              const failed = results.testResults.flatMap((file) =>
+                file.assertionResults
+                  .filter((t) => t.status === 'failed')
+                  .map((t) => ({ name: t.fullName, message: stripAnsi(t.failureMessages.join('\n')).slice(0, 2000) })),
+              );
+
+              const failedSuites = results.testResults.filter((f) => f.status === 'failed' && f.assertionResults.length === 0);
+
+              if (failed.length || failedSuites.length) {
+                lines.push('', '<details open>', '<summary>Failures</summary>', '');
+                for (const t of failed) {
+                  lines.push(`**${t.name}**`, '```', t.message, '```');
+                }
+                for (const f of failedSuites) {
+                  lines.push(`**${f.name.split('/app/').pop()}** (suite failed to run)`, '```', stripAnsi(f.message ?? '').slice(0, 2000), '```');
+                }
+                lines.push('</details>');
+              }
+            }
+
+            if (coverage) {
+              const { statements, branches, functions, lines: covLines } = coverage.total;
+              lines.push(
+                '',
+                '| Coverage | % |',
+                '|---|---|',
+                `| Statements | ${statements.pct}% |`,
+                `| Branches | ${branches.pct}% |`,
+                `| Functions | ${functions.pct}% |`,
+                `| Lines | ${covLines.pct}% |`,
+              );
+            }
+
+            const body = lines.join('\n');
+            const { owner, repo } = context.repo;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: context.issue.number,
+            });
+
+            const existing = comments.find((c) => c.body?.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number: context.issue.number, body });
+            }
+
+      - name: Fail on lint or audit findings
+        if: steps.lint.outcome == 'failure' || steps.audit.outcome == 'failure'
+        run: |
+          echo "::error::oxlint: ${{ steps.lint.outcome }}, npm audit: ${{ steps.audit.outcome }}. See the logs or the PR comment."
+          exit 1
 
       - name: Build
         env:
@@ -63,6 +193,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    outputs:
+      url: ${{ steps.url.outputs.value }}
 
     steps:
       - name: Download build
@@ -96,3 +228,223 @@ jobs:
           app_location: dist
           skip_app_build: true
           skip_api_build: true
+
+      - name: Get app URL
+        id: url
+        run: |
+          host=$(az staticwebapp show \
+            --name "stapp-${PROJECT}-${APP_ENV}" \
+            --resource-group "rg-${PROJECT}-${APP_ENV}" \
+            --query defaultHostname -o tsv)
+          echo "value=https://$host" >> "$GITHUB_OUTPUT"
+
+  e2e:
+    if: ${{ !cancelled() && needs.deploy.result == 'success' && github.ref_name != 'dev' }}
+    needs: deploy
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      passed: ${{ steps.summary.outputs.passed }}
+      failed: ${{ steps.summary.outputs.failed }}
+      flaky: ${{ steps.summary.outputs.flaky }}
+      suite: ${{ steps.summary.outputs.suite }}
+
+    defaults:
+      run:
+        working-directory: app
+
+    env:
+      BASE_URL: ${{ needs.deploy.outputs.url }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+
+      - name: Run tests
+        run: |
+          if [[ "$APP_ENV" == "qa" || "$APP_ENV" == "stg" ]]; then
+            npm run test:e2e
+          else
+            npm run test:smoke
+          fi
+
+      - name: Summarize results
+        id: summary
+        if: always()
+        run: |
+          if [[ "$APP_ENV" == "qa" || "$APP_ENV" == "stg" ]]; then suite="Smoke + E2E"; else suite="Smoke"; fi
+          echo "suite=$suite" >> "$GITHUB_OUTPUT"
+          if [[ -f e2e-results.json ]]; then
+            node -e '
+              const { stats } = require("./e2e-results.json");
+              const out = `passed=${stats.expected}\nfailed=${stats.unexpected}\nflaky=${stats.flaky}\n`;
+              require("fs").appendFileSync(process.env.GITHUB_OUTPUT, out);
+            '
+          fi
+
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report-${{ env.APP_ENV }}
+          path: app/playwright-report
+          retention-days: 14
+
+  lighthouse:
+    if: ${{ !cancelled() && needs.deploy.result == 'success' && github.ref_name == 'stg' }}
+    needs: deploy
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      scores: ${{ steps.scores.outputs.value }}
+
+    defaults:
+      run:
+        working-directory: app
+
+    env:
+      LHCI: "@lhci/cli@0.16.1"
+      BASE_URL: ${{ needs.deploy.outputs.url }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+
+      - name: Collect
+        run: npx --yes "$LHCI" collect --url="$BASE_URL/"
+
+      - name: Save reports
+        if: always()
+        run: npx --yes "$LHCI" upload
+
+      - name: Read scores
+        id: scores
+        if: always()
+        run: |
+          [[ -f .lighthouseci/reports/manifest.json ]] || exit 0
+          node -e '
+            const run = require("./.lighthouseci/reports/manifest.json").find((r) => r.isRepresentativeRun);
+            require("fs").appendFileSync(process.env.GITHUB_OUTPUT, `value=${JSON.stringify(run.summary)}\n`);
+          '
+
+      - name: Upload Lighthouse reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: lighthouse-report
+          path: app/.lighthouseci/reports
+          retention-days: 14
+
+      - name: Assert thresholds
+        run: npx --yes "$LHCI" assert
+
+  # Records this commit as a known-good deployment; rollback.yml uses these tags.
+  mark-good:
+    if: ${{ !cancelled() && needs.deploy.result == 'success' && (needs.e2e.result == 'success' || needs.e2e.result == 'skipped') }}
+    needs: [deploy, e2e]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Tag deployment
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+            const ref = `refs/tags/deploy/${process.env.APP_ENV}/${stamp}`;
+            await github.rest.git.createRef({ owner: context.repo.owner, repo: context.repo.repo, ref, sha: context.sha });
+            core.notice(`Tagged ${context.sha} as ${ref}`);
+
+  rollback:
+    if: ${{ !cancelled() && github.ref_name == 'prd' && needs.e2e.result == 'failure' }}
+    needs: e2e
+    uses: ./.github/workflows/rollback.yml
+    permissions:
+      contents: write
+      id-token: write
+    with:
+      environment: prd
+      exclude_current: false
+
+  report:
+    if: ${{ always() && needs.deploy.result == 'success' && github.ref_name != 'dev' }}
+    needs: [deploy, e2e, lighthouse, rollback]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Comment on commit
+        uses: actions/github-script@v9
+        env:
+          APP_URL: ${{ needs.deploy.outputs.url }}
+          E2E_RESULT: ${{ needs.e2e.result }}
+          E2E_SUITE: ${{ needs.e2e.outputs.suite }}
+          E2E_PASSED: ${{ needs.e2e.outputs.passed }}
+          E2E_FAILED: ${{ needs.e2e.outputs.failed }}
+          E2E_FLAKY: ${{ needs.e2e.outputs.flaky }}
+          LH_RESULT: ${{ needs.lighthouse.result }}
+          LH_SCORES: ${{ needs.lighthouse.outputs.scores }}
+          ROLLBACK_RESULT: ${{ needs.rollback.result }}
+          ROLLBACK_SHA: ${{ needs.rollback.outputs.sha }}
+        with:
+          script: |
+            const e = process.env;
+            const icon = (result) => ({ success: '✅', failure: '❌', cancelled: '⚪', skipped: '⏭️' })[result] ?? '❔';
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+
+            const lines = [
+              `### Post-deploy checks — ${e.APP_ENV}`,
+              '',
+              `🌐 ${e.APP_URL}`,
+              '',
+              `#### ${icon(e.E2E_RESULT)} Playwright (${e.E2E_SUITE || 'Smoke'})`,
+              `Passed: ${e.E2E_PASSED || 0} &nbsp; Failed: ${e.E2E_FAILED || 0} &nbsp; Flaky: ${e.E2E_FLAKY || 0}`,
+            ];
+
+            if (e.LH_RESULT !== 'skipped') {
+              lines.push('', `#### ${icon(e.LH_RESULT)} Lighthouse`);
+              if (e.LH_SCORES) {
+                const scores = JSON.parse(e.LH_SCORES);
+                const labels = { performance: 'Performance', accessibility: 'Accessibility', 'best-practices': 'Best practices', seo: 'SEO' };
+                lines.push('| Category | Score |', '|---|---|');
+                for (const [key, label] of Object.entries(labels)) {
+                  if (key in scores) lines.push(`| ${label} | ${Math.round(scores[key] * 100)} |`);
+                }
+              }
+            }
+
+            if (e.ROLLBACK_RESULT === 'success') {
+              lines.push('', `#### ↩️ Automatic rollback`, `Smoke test failed, so ${e.APP_ENV} was rolled back to \`${e.ROLLBACK_SHA.slice(0, 7)}\`.`);
+            } else if (e.ROLLBACK_RESULT === 'failure') {
+              lines.push('', `#### 🚨 Automatic rollback failed`, `Smoke test failed and the rollback did not complete. **${e.APP_ENV} needs manual action.**`);
+            }
+
+            lines.push('', `Reports are attached to the [workflow run](${runUrl}).`);
+
+            await github.rest.repos.createCommitComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              commit_sha: context.sha,
+              body: lines.join('\n'),
+            });

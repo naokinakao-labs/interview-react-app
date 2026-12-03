@@ -1,0 +1,227 @@
+name: Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment (branch) to roll back
+        type: choice
+        options: [dev, qa, stg, prd]
+        required: true
+      ref:
+        description: Tag, commit SHA or branch to deploy. Leave empty to roll back to the previous deployed version.
+        type: string
+        required: false
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      ref:
+        type: string
+        required: false
+        default: ""
+      exclude_current:
+        description: Skip the latest known-good deployment (true when that version is the one currently live).
+        type: boolean
+        required: false
+        default: true
+    outputs:
+      sha:
+        value: ${{ jobs.resolve.outputs.sha }}
+
+concurrency:
+  group: rollback-${{ inputs.environment }}
+  cancel-in-progress: false
+
+env:
+  PROJECT: example-crm
+  APP_ENV: ${{ inputs.environment }}
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.target.outputs.sha }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve target version
+        id: target
+        env:
+          REF: ${{ inputs.ref }}
+          EXCLUDE_CURRENT: ${{ github.event_name == 'workflow_dispatch' || inputs.exclude_current }}
+        run: |
+          if [[ -n "$REF" ]]; then
+            sha=$(git rev-parse --verify --quiet "origin/$REF^{commit}" || git rev-parse --verify --quiet "$REF^{commit}") || {
+              echo "::error::'$REF' is not a known branch, tag or commit."; exit 1; }
+            source="ref '$REF'"
+          else
+            position=1
+            [[ "$EXCLUDE_CURRENT" == "true" ]] && position=2
+            tag=$(git tag --list "deploy/${APP_ENV}/*" --sort=-refname | sed -n "${position}p")
+            if [[ -z "$tag" ]]; then
+              echo "::error::No previous known-good deployment found for ${APP_ENV}."; exit 1
+            fi
+            sha=$(git rev-list -n 1 "$tag")
+            source="tag $tag"
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Rolling back ${APP_ENV} to ${sha} (${source})" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: resolve
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    defaults:
+      run:
+        working-directory: app
+
+    steps:
+      - name: Checkout target version
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        env:
+          VITE_APP_ENV: ${{ env.APP_ENV }}
+        run: npm run build
+
+      - name: Upload build
+        uses: actions/upload-artifact@v7
+        with:
+          name: rollback-dist
+          path: app/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      url: ${{ steps.url.outputs.value }}
+
+    steps:
+      - name: Download build
+        uses: actions/download-artifact@v8
+        with:
+          name: rollback-dist
+          path: dist
+
+      - name: Azure login
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Get deployment token
+        id: token
+        run: |
+          token=$(az staticwebapp secrets list \
+            --name "stapp-${PROJECT}-${APP_ENV}" \
+            --resource-group "rg-${PROJECT}-${APP_ENV}" \
+            --query properties.apiKey -o tsv)
+          echo "::add-mask::$token"
+          echo "value=$token" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy to Static Web App
+        uses: Azure/static-web-apps-deploy@v1
+        with:
+          azure_static_web_apps_api_token: ${{ steps.token.outputs.value }}
+          action: upload
+          app_location: dist
+          skip_app_build: true
+          skip_api_build: true
+
+      - name: Get app URL
+        id: url
+        run: |
+          host=$(az staticwebapp show \
+            --name "stapp-${PROJECT}-${APP_ENV}" \
+            --resource-group "rg-${PROJECT}-${APP_ENV}" \
+            --query defaultHostname -o tsv)
+          echo "value=https://$host" >> "$GITHUB_OUTPUT"
+
+  smoke:
+    needs: [resolve, deploy]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    defaults:
+      run:
+        working-directory: app
+
+    env:
+      BASE_URL: ${{ needs.deploy.outputs.url }}
+
+    steps:
+      - name: Checkout target version
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Check for smoke test
+        id: check
+        run: echo "exists=$([[ -f e2e/smoke.spec.js ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node
+        if: steps.check.outputs.exists == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Run smoke test
+        if: steps.check.outputs.exists == 'true'
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          npm run test:smoke
+
+      - name: Upload Playwright report
+        if: always() && steps.check.outputs.exists == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: rollback-playwright-report
+          path: app/playwright-report
+          retention-days: 14
+
+  mark-good:
+    needs: [resolve, smoke]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Tag deployment
+        uses: actions/github-script@v9
+        env:
+          SHA: ${{ needs.resolve.outputs.sha }}
+        with:
+          script: |
+            const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+            const ref = `refs/tags/deploy/${process.env.APP_ENV}/${stamp}`;
+            await github.rest.git.createRef({ owner: context.repo.owner, repo: context.repo.repo, ref, sha: process.env.SHA });
+            core.notice(`Tagged ${process.env.SHA} as ${ref}`);
