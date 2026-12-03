@@ -1,0 +1,25 @@
+name: Enforce branch flow
+
+on:
+  pull_request:
+    branches: [qa, stg, prd]
+
+jobs:
+  check-source-branch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate source branch
+        env:
+          BASE: ${{ github.base_ref }}
+          HEAD: ${{ github.head_ref }}
+        run: |
+          case "$BASE" in
+            qa)  allowed=dev ;;
+            stg) allowed=qa ;;
+            prd) allowed=stg ;;
+          esac
+          if [ "$HEAD" != "$allowed" ]; then
+            echo "::error::PRs into '$BASE' must come from '$allowed' (got '$HEAD')."
+            exit 1
+          fi
+          echo "OK: $HEAD -> $BASE"
