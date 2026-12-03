@@ -15,7 +15,9 @@ export default function ContactList({ contacts, onEdit, onDelete, onStatusChange
             <th>Contact</th>
             <th>Status</th>
             <th className="num">Value</th>
-            <th />
+            <th>
+              <span className="sr-only">Actions</span>
+            </th>
           </tr>
         </thead>
         <tbody>
@@ -32,6 +34,7 @@ export default function ContactList({ contacts, onEdit, onDelete, onStatusChange
               </td>
               <td>
                 <select
+                  aria-label={`Status of ${c.name}`}
                   className={`badge badge-${c.status}`}
                   value={c.status}
                   onChange={(e) => onStatusChange(c.id, e.target.value)}
