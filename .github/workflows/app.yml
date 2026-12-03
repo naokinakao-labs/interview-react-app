@@ -42,19 +42,31 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # Lint and audit don't stop the job right away so their results can be posted on the PR;
+      # the "Fail on lint or audit findings" step blocks the build afterwards.
       - name: Lint
-        run: npm run lint
+        id: lint
+        continue-on-error: true
+        run: npm run lint 2>&1 | tee lint.txt
 
       - name: Dependency audit
-        run: npm audit --audit-level=high
+        id: audit
+        continue-on-error: true
+        run: |
+          npm audit --json > audit.json || true
+          npm audit --audit-level=high 2>&1 | tee audit.txt
 
       - name: Test
         id: test
         run: npm run test:coverage -- --reporter=default --reporter=json --outputFile.json=test-results.json
 
-      - name: Comment PR - Test results
-        if: always() && github.event_name == 'pull_request' && steps.test.outcome != 'skipped'
+      - name: Comment PR - App results
+        if: always() && github.event_name == 'pull_request' && steps.lint.outcome != 'skipped'
         uses: actions/github-script@v9
+        env:
+          LINT_OUTCOME: ${{ steps.lint.outcome }}
+          AUDIT_OUTCOME: ${{ steps.audit.outcome }}
+          TEST_OUTCOME: ${{ steps.test.outcome }}
         with:
           script: |
             const fs = require('fs');
@@ -63,11 +75,42 @@ jobs:
             const marker = `<!-- app-tests-${envName} -->`;
             const readJson = (path) => (fs.existsSync(path) ? JSON.parse(fs.readFileSync(path, 'utf8')) : null);
             const stripAnsi = (text) => text.replace(/\u001b\[[0-9;]*m/g, '');
+            const icon = (outcome) => ({ success: '✅', failure: '❌', skipped: '⏭️' })[outcome] ?? '⚪';
+            const readText = (path, max) => {
+              if (!fs.existsSync(path)) return '';
+              const text = stripAnsi(fs.readFileSync(path, 'utf8')).trim();
+              return text.length > max ? text.slice(0, max) + '\n\n... truncated, see the workflow logs.' : text;
+            };
+            const details = (summary, text, open) =>
+              text ? ['', `<details${open ? ' open' : ''}>`, `<summary>${summary}</summary>`, '', '```', text, '```', '', '</details>'] : [];
+
+            const lines = [marker, `### App — ${envName}`, ''];
+
+            const lint = readText('app/lint.txt', 15000);
+            const lintCounts = lint.match(/Found (\d+) warnings? and (\d+) errors?/);
+            lines.push(
+              `#### ${icon(process.env.LINT_OUTCOME)} oxlint`,
+              lintCounts
+                ? `⚠️ Warnings: ${lintCounts[1]} &nbsp; ❌ Errors: ${lintCounts[2]}`
+                : process.env.LINT_OUTCOME === 'success' ? 'No issues found.' : 'See the output below.',
+              ...details('Show oxlint output', lint, process.env.LINT_OUTCOME === 'failure'),
+              '',
+            );
+
+            const audit = readJson('app/audit.json')?.metadata?.vulnerabilities;
+            lines.push(`#### ${icon(process.env.AUDIT_OUTCOME)} npm audit (fails on high or critical)`);
+            lines.push(
+              audit
+                ? `🔴 Critical: ${audit.critical} &nbsp; 🟠 High: ${audit.high} &nbsp; 🟡 Moderate: ${audit.moderate} &nbsp; 🔵 Low: ${audit.low}`
+                : 'No results.',
+            );
+            if (audit?.total) {
+              lines.push(...details('Show npm audit output', readText('app/audit.txt', 15000), process.env.AUDIT_OUTCOME === 'failure'));
+            }
+            lines.push('', `#### ${icon(process.env.TEST_OUTCOME)} Tests`);
 
             const results = readJson('app/test-results.json');
             const coverage = readJson('app/coverage/coverage-summary.json');
-
-            const lines = [marker, `### React Tests — ${envName}`, ''];
 
             if (!results) {
               lines.push('⚠️ Tests did not produce results. Check the workflow logs.');
@@ -124,6 +167,12 @@ jobs:
             } else {
               await github.rest.issues.createComment({ owner, repo, issue_number: context.issue.number, body });
             }
+
+      - name: Fail on lint or audit findings
+        if: steps.lint.outcome == 'failure' || steps.audit.outcome == 'failure'
+        run: |
+          echo "::error::oxlint: ${{ steps.lint.outcome }}, npm audit: ${{ steps.audit.outcome }}. See the logs or the PR comment."
+          exit 1
 
       - name: Build
         env:
