@@ -2,11 +2,10 @@ import { useMemo, useState } from 'react'
 import ContactForm from './components/ContactForm'
 import ContactList from './components/ContactList'
 import Stats from './components/Stats'
-import { SAMPLE_CONTACTS, STATUSES } from './constants'
+import { SAMPLE_CONTACTS, STATUSES, appTitle } from './constants'
 import './App.css'
 
-const APP_ENV = import.meta.env.VITE_APP_ENV
-const TITLE = APP_ENV && APP_ENV !== 'prd' ? `Example CRM - ${APP_ENV}` : 'Example CRM'
+const TITLE = appTitle(import.meta.env.VITE_APP_ENV)
 
 export default function App() {
   const [contacts, setContacts] = useState(SAMPLE_CONTACTS)

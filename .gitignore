@@ -12,6 +12,8 @@ dist/
 dist-ssr/
 *.local
 .env.*.local
+coverage/
+test-results.json
 
 # Terraform
 .terraform/
