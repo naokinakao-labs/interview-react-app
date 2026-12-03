@@ -6,6 +6,8 @@ export const STATUSES = [
   { id: 'lost', label: 'Lost' },
 ]
 
+export const appTitle = (env) => (env && env !== 'prd' ? `Example CRM - ${env}` : 'Example CRM')
+
 export const statusLabel = (id) => STATUSES.find((s) => s.id === id)?.label ?? id
 
 export const EMPTY_CONTACT = {
