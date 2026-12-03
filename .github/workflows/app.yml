@@ -48,6 +48,9 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      - name: Dependency audit
+        run: npm audit --audit-level=high
+
       - name: Test
         id: test
         run: npm run test:coverage -- --reporter=default --reporter=json --outputFile.json=test-results.json

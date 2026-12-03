@@ -23,6 +23,7 @@ jobs:
       contents: read
       pull-requests: write
       id-token: write
+      security-events: write
 
     defaults:
       run:
@@ -51,6 +52,32 @@ jobs:
 
       - name: Terraform Format Check
         run: terraform fmt -check -recursive
+
+      - name: Setup TFLint
+        uses: terraform-linters/setup-tflint@v6
+        with:
+          tflint_version: v0.66.0
+
+      - name: TFLint
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          tflint --init
+          tflint --recursive --format compact
+
+      - name: Trivy misconfiguration scan
+        run: |
+          docker run --rm -v "$PWD:/src" aquasec/trivy:0.77.0 config \
+            --format sarif --output /src/trivy.sarif /src
+          docker run --rm -v "$PWD:/src" aquasec/trivy:0.77.0 config \
+            --severity HIGH,CRITICAL --exit-code 1 /src
+
+      - name: Upload Trivy results to GitHub Security
+        if: always() && hashFiles('infra/trivy.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: infra/trivy.sarif
+          category: trivy-terraform
 
       - name: Terraform Init
         run: terraform init -input=false -reconfigure -backend-config="envs/${TF_ENV}/${TF_ENV}.tfbackend"

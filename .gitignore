@@ -20,6 +20,7 @@ test-results.json
 *.tfstate
 *.tfstate.*
 *.tfplan
+*.sarif
 crash.log
 crash.*.log
 override.tf
