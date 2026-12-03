@@ -1,0 +1,75 @@
+name: Deploy
+
+on:
+  push:
+    branches: [dev, qa, stg, prd]
+
+concurrency:
+  group: deploy-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      infra: ${{ steps.detect.outputs.infra }}
+      app: ${{ steps.detect.outputs.app }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Detect changes
+        id: detect
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if ! changed=$(git diff --name-only "$BEFORE" HEAD 2>/dev/null); then
+            echo "No usable previous commit (new branch or force push); deploying everything."
+            echo "infra=true" >> "$GITHUB_OUTPUT"
+            echo "app=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Changed files:"
+          echo "$changed"
+
+          has_changes() { grep -qE "$1" <<< "$changed" && echo true || echo false; }
+          echo "infra=$(has_changes '^(infra/|\.github/workflows/(terraform|deploy)\.yml$)')" >> "$GITHUB_OUTPUT"
+          echo "app=$(has_changes '^(app/|\.github/workflows/(app|deploy|rollback)\.yml$)')" >> "$GITHUB_OUTPUT"
+
+  # Single approval for both terraform apply and the app deployment in prd.
+  approval:
+    if: github.ref_name == 'prd' && (needs.changes.outputs.infra == 'true' || needs.changes.outputs.app == 'true')
+    needs: changes
+    runs-on: ubuntu-latest
+    environment: prd
+    steps:
+      - name: Approved
+        env:
+          INFRA: ${{ needs.changes.outputs.infra }}
+          APP: ${{ needs.changes.outputs.app }}
+        run: echo "Deployment to prd approved (infra=$INFRA, app=$APP)."
+
+  terraform:
+    if: ${{ !cancelled() && !failure() && needs.changes.outputs.infra == 'true' }}
+    needs: [changes, approval]
+    uses: ./.github/workflows/terraform.yml
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+      security-events: write
+
+  app:
+    if: ${{ !cancelled() && !failure() && needs.changes.outputs.app == 'true' }}
+    needs: [changes, approval, terraform]
+    uses: ./.github/workflows/app.yml
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write

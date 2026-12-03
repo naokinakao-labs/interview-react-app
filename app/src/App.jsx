@@ -41,7 +41,7 @@ export default function App() {
   }
 
   return (
-    <div className="app">
+    <main className="app">
       <header className="header">
         <h1>{TITLE}</h1>
         <button className="btn btn-primary" onClick={() => setEditing({})}>
@@ -54,11 +54,12 @@ export default function App() {
       <div className="toolbar">
         <input
           type="search"
+          aria-label="Search contacts"
           placeholder="Search by name, company or email…"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />
-        <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+        <select aria-label="Filter by status" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
           <option value="all">All statuses</option>
           {STATUSES.map((s) => (
             <option key={s.id} value={s.id}>
@@ -76,6 +77,6 @@ export default function App() {
       />
 
       {editing && <ContactForm initial={editing} onSave={saveContact} onCancel={() => setEditing(null)} />}
-    </div>
+    </main>
   )
 }

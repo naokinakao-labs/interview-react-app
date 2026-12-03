@@ -6,11 +6,8 @@ on:
     paths:
       - "infra/**"
       - ".github/workflows/terraform.yml"
-  push:
-    branches: [dev, qa, stg, prd]
-    paths:
-      - "infra/**"
-      - ".github/workflows/terraform.yml"
+  # Apply on merge is triggered by deploy.yml
+  workflow_call:
 
 concurrency:
   group: terraform-${{ github.event_name == 'pull_request' && github.base_ref || github.ref_name }}
